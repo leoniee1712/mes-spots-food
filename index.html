@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14532d">
+<title>MesSpotsFood</title>
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="MesSpotsFood">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%2314532d'/%3E%3Ccircle cx='50' cy='50' r='26' fill='%23e8b923'/%3E%3Ccircle cx='50' cy='50' r='12' fill='%2314532d'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;700;800&display=swap" rel="stylesheet">
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#eef0e8;color:#1b1f1a;-webkit-tap-highlight-color:transparent}
+  .ff{font-family:"Bricolage Grotesque",system-ui,sans-serif}
+  .safe-b{padding-bottom:env(safe-area-inset-bottom)}
+  .safe-t{padding-top:env(safe-area-inset-top)}
+  button,select,input,textarea{font:inherit}
+  :focus-visible{outline:3px solid #e8b923;outline-offset:2px}
+</style>
+</head>
+<body>
+<header class="safe-t bg-[#14532d] text-white sticky top-0 z-20">
+  <div class="max-w-xl mx-auto px-4 py-3 flex items-baseline justify-between">
+    <h1 class="ff text-2xl font-extrabold tracking-tight">MesSpotsFood</h1>
+    <span class="flex items-center gap-3">
+      <button id="installBtn" class="hidden text-sm font-bold bg-[#e8b923] text-stone-900 px-3 py-1 rounded-full">Installer</button>
+      <span id="hdrInfo" class="text-sm text-emerald-100"></span>
+    </span>
+  </div>
+</header>
+
+<main id="app" class="max-w-xl mx-auto pb-28"></main>
+
+<!-- Barre de navigation fixe en bas -->
+<nav class="fixed bottom-0 inset-x-0 z-30 bg-white border-t border-stone-300 safe-b">
+  <div class="max-w-xl mx-auto grid grid-cols-3">
+    <button data-act="tab" data-v="resto" id="nav-resto" class="py-3 min-h-[56px] text-sm font-semibold">Restaurant</button>
+    <button data-act="tab" data-v="cmd" id="nav-cmd" class="py-3 min-h-[56px] text-sm font-semibold">Commande</button>
+    <button data-act="tab" data-v="hist" id="nav-hist" class="py-3 min-h-[56px] text-sm font-semibold">Historique</button>
+  </div>
+</nav>
+
+<div id="overlay"></div>
+<div id="toast" class="fixed left-1/2 -translate-x-1/2 bottom-24 z-[70] hidden bg-stone-900 text-white text-sm px-4 py-2 rounded-full"></div>
+
+<script>
+/* ===================== Données & stockage local ===================== */
+const STYLES = ['Döner','Sushi','Pizza','Fast Food','Italien','Asiatique','Burger','Tacos','Snack','Autre'];
+const DAYS = ['Lundi','Mardi','Mercredi','Jeudi','Vendredi','Samedi','Dimanche'];
+const KEY = 'messpotsfood_v1';
+const IN = 'w-full border border-stone-300 rounded-xl px-3 py-3 text-base bg-white';
+const BTN = 'rounded-xl px-4 py-3 font-semibold min-h-[48px]';
+
+let S = { restos: [], orders: [], draft: { rid: '', note: '' } };
+let ui = { tab: 'resto', q: '', style: 'Tous', sort: 'nom', pos: null };
+let F = null;          // brouillon du formulaire restaurant en cours
+let detailId = null;   // fiche détail ouverte
+
+try { const raw = localStorage.getItem(KEY); if (raw) S = Object.assign(S, JSON.parse(raw)); } catch (e) {}
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(S)); return true; }
+  catch (e) { toast('Stockage plein : supprimez des photos ou des restaurants.'); return false; }
+}
+const $ = id => document.getElementById(id);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+
+/* Protection XSS : tout texte saisi passe par esc() avant injection */
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function toast(msg) {
+  const t = $('toast'); t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), 2200);
+}
+
+/* ===================== Horaires & statut Ouvert/Fermé ===================== */
+const emptyHours = () => DAYS.map(() => ({ c: false, s1: '', e1: '', s2: '', e2: '' }));
+const tm = s => { const [h, m] = s.split(':').map(Number); return h * 60 + m; };
+const slots = d => (!d || d.c) ? [] : [[d.s1, d.e1], [d.s2, d.e2]].filter(s => s[0] && s[1]).map(s => [tm(s[0]), tm(s[1])]);
+const hasHours = r => r.hours && r.hours.some(d => d.c || d.s1 || d.s2);
+
+/* true = ouvert, false = fermé, null = horaires non renseignés */
+function openState(r) {
+  if (!hasHours(r)) return null;
+  const n = new Date(), mi = n.getHours() * 60 + n.getMinutes();
+  const d = (n.getDay() + 6) % 7, p = (d + 6) % 7;
+  for (const [a, b] of slots(r.hours[d])) if (b > a ? (mi >= a && mi < b) : mi >= a) return true;
+  for (const [a, b] of slots(r.hours[p])) if (b <= a && mi < b) return true; // créneau passant minuit
+  return false;
+}
+function badge(r) {
+  const s = openState(r);
+  if (s === null) return '<span class="text-xs font-bold px-2 py-1 rounded-full bg-stone-200 text-stone-600">Horaires ?</span>';
+  return s ? '<span class="text-xs font-bold px-2 py-1 rounded-full bg-green-100 text-green-800">Ouvert</span>'
+           : '<span class="text-xs font-bold px-2 py-1 rounded-full bg-red-100 text-red-700">Fermé</span>';
+}
+function dayText(d) {
+  if (!d) return '—';
+  if (d.c) return 'Fermé';
+  const t = [[d.s1, d.e1], [d.s2, d.e2]].filter(s => s[0] && s[1]).map(s => s[0] + '–' + s[1]);
+  return t.length ? t.join(' · ') : '—';
+}
+const todayText = r => hasHours(r) ? dayText(r.hours[(new Date().getDay() + 6) % 7]) : '';
+
+/* ===================== Distance ===================== */
+function parseDist(str) { // "1,2 km", "800 m", "5 min" → km approximatif
+  const m = /([\d.,]+)\s*(km|m|min)?/i.exec(str || ''); if (!m) return Infinity;
+  const n = parseFloat(m[1].replace(',', '.')); if (isNaN(n)) return Infinity;
+  const u = (m[2] || 'km').toLowerCase();
+  return u === 'min' ? n * 0.08 : u === 'm' ? n / 1000 : n;
+}
+function haversine(a, b, c, d) {
+  const R = 6371, t = x => x * Math.PI / 180;
+  const h = Math.sin(t(c - a) / 2) ** 2 + Math.cos(t(a)) * Math.cos(t(c)) * Math.sin(t(d - b) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+function distVal(r) {
+  if (ui.pos && r.lat != null && r.lng != null) return haversine(ui.pos.lat, ui.pos.lng, r.lat, r.lng);
+  return parseDist(r.dist);
+}
+function distLabel(r) {
+  if (ui.pos && r.lat != null) { const k = distVal(r); return (k < 1 ? Math.round(k * 1000) + ' m' : k.toFixed(1).replace('.', ',') + ' km'); }
+  return r.dist || '';
+}
+
+/* ===================== Notes (étoiles) ===================== */
+function stars(n, act) {
+  return [1, 2, 3, 4, 5].map(i =>
+    `<button ${act ? `data-act="star" data-v="${i}"` : 'tabindex="-1"'} class="text-2xl leading-none ${i <= n ? 'text-amber-500' : 'text-stone-300'}" aria-label="${i} étoile${i > 1 ? 's' : ''}">★</button>`).join('');
+}
+
+/* ===================== Compression d'image ===================== */
+function compress(file, max = 900, q = 0.6) {
+  return new Promise((res, rej) => {
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => {
+      const k = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url); res(c.toDataURL('image/jpeg', q));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); rej(); };
+    img.src = url;
+  });
+}
+
+/* ===================== Rendu : onglets ===================== */
+function render() {
+  ['resto', 'cmd', 'hist'].forEach(t => {
+    const b = $('nav-' + t), on = ui.tab === t;
+    b.className = 'py-3 min-h-[56px] text-sm font-semibold ' + (on ? 'text-[#14532d] border-t-4 border-[#e8b923] -mt-px bg-emerald-50' : 'text-stone-500');
+  });
+  if (ui.tab === 'resto') renderResto(); else if (ui.tab === 'cmd') renderCmd(); else renderHist();
+}
+
+/* ---------- Restaurants ---------- */
+function renderResto() {
+  const chips = ['Tous', ...STYLES].map(s =>
+    `<button data-act="style" data-v="${esc(s)}" class="shrink-0 px-4 py-2 rounded-full text-sm font-semibold border ${ui.style === s ? 'bg-[#14532d] text-white border-[#14532d]' : 'bg-white border-stone-300'}">${esc(s)}</button>`).join('');
+  $('app').innerHTML = `
+    <div class="px-4 pt-4 space-y-3">
+      <input id="search" type="search" placeholder="Rechercher un restaurant…" value="${esc(ui.q)}" class="${IN}">
+      <div class="flex gap-2 overflow-x-auto pb-1">${chips}</div>
+      <div class="flex gap-2 items-center">
+        <select id="sort" class="${IN} !w-auto flex-1">
+          <option value="nom" ${ui.sort === 'nom' ? 'selected' : ''}>Tri : nom</option>
+          <option value="dist" ${ui.sort === 'dist' ? 'selected' : ''}>Tri : distance</option>
+          <option value="note" ${ui.sort === 'note' ? 'selected' : ''}>Tri : note</option>
+        </select>
+        <button data-act="geo" class="${BTN} ${ui.pos ? 'bg-[#e8b923] text-stone-900' : 'bg-white border border-stone-300'}">${ui.pos ? 'Position active' : 'Près de moi'}</button>
+      </div>
+    </div>
+    <div id="list" class="mt-3"></div>
+    <button data-act="add" class="fixed right-4 bottom-24 z-30 bg-[#14532d] text-white w-14 h-14 rounded-full text-3xl shadow-lg" aria-label="Ajouter un restaurant">+</button>`;
+  renderList();
+}
+function renderList() {
+  const q = ui.q.trim().toLowerCase();
+  let L = S.restos.filter(r => (ui.style === 'Tous' || r.style === ui.style) &&
+    (!q || (r.name + ' ' + (r.addr || '') + ' ' + r.style).toLowerCase().includes(q)));
+  if (ui.sort === 'dist') L.sort((a, b) => distVal(a) - distVal(b));
+  else if (ui.sort === 'note') L.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+  else L.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  $('hdrInfo').textContent = S.restos.length + ' spot' + (S.restos.length > 1 ? 's' : '');
+  $('list').innerHTML = L.length ? L.map(r => `
+    <button data-act="open" data-id="${esc(r.id)}" class="w-full text-left px-4 py-4 border-t border-stone-300 bg-white/60 active:bg-white">
+      <div class="flex justify-between items-start gap-2">
+        <div class="min-w-0">
+          <div class="ff text-lg font-bold truncate">${esc(r.name)}</div>
+          <div class="text-sm text-stone-600">${esc(r.style)}${distLabel(r) ? ' — ' + esc(distLabel(r)) : ''}</div>
+        </div>
+        ${badge(r)}
+      </div>
+      <div class="flex justify-between items-center mt-1 text-sm text-stone-600">
+        <span>${esc(todayText(r))}</span>
+        <span class="text-amber-500">${r.rating ? '★'.repeat(r.rating) : ''}</span>
+      </div>
+    </button>`).join('') + '<div class="border-t border-stone-300"></div>'
+    : `<p class="px-4 py-10 text-center text-stone-600">${S.restos.length ? 'Aucun restaurant ne correspond.' : 'Aucun restaurant pour l’instant. Touchez + pour ajouter le premier.'}</p>`;
+}
+
+/* ---------- Commande ---------- */
+function renderCmd() {
+  $('hdrInfo').textContent = '';
+  const opts = S.restos.slice().sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+    .map(r => `<option value="${esc(r.id)}" ${S.draft.rid === r.id ? 'selected' : ''}>${esc(r.name)}</option>`).join('');
+  $('app').innerHTML = `
+    <div class="px-4 pt-4 space-y-3">
+      <h2 class="ff text-xl font-bold">Préparer une commande</h2>
+      <select id="dRid" class="${IN}"><option value="">Restaurant (optionnel)</option>${opts}</select>
+      <textarea id="dNote" rows="9" placeholder="Ex. : 1 menu Burger + frites, 1 boisson sans sucre…" class="${IN}">${esc(S.draft.note)}</textarea>
+      <button data-act="saveorder" class="${BTN} w-full bg-[#14532d] text-white">Enregistrer la commande</button>
+    </div>`;
+}
+
+/* ---------- Historique ---------- */
+function renderHist() {
+  $('hdrInfo').textContent = S.orders.length + ' commande' + (S.orders.length > 1 ? 's' : '');
+  const L = S.orders.slice().sort((a, b) => b.t - a.t);
+  $('app').innerHTML = `<div class="pt-4"><h2 class="ff text-xl font-bold px-4 mb-3">Historique</h2>` + (L.length ? L.map(o => {
+    const d = new Date(o.t);
+    return `<div class="px-4 py-4 border-t border-stone-300 bg-white/60">
+      <div class="flex justify-between text-sm text-stone-600">
+        <span>${d.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })} à ${d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}</span>
+        <span class="font-semibold text-stone-900">${esc(o.rname || '')}</span>
+      </div>
+      <p class="mt-2 whitespace-pre-wrap">${esc(o.note)}</p>
+      <div class="flex gap-2 mt-3">
+        <button data-act="reload" data-id="${esc(o.id)}" class="${BTN} flex-1 bg-[#e8b923] text-stone-900">Recharger</button>
+        <button data-act="delorder" data-id="${esc(o.id)}" class="${BTN} border border-red-300 text-red-700 bg-white">Supprimer</button>
+      </div></div>`;
+  }).join('') + '<div class="border-t border-stone-300"></div>' : '<p class="px-4 py-10 text-center text-stone-600">Aucune commande enregistrée.</p>') + '</div>';
+}
+
+/* ===================== Fiche détail ===================== */
+function renderDetail() {
+  const r = S.restos.find(x => x.id === detailId); if (!r) { closeOv(); return; }
+  const n = (new Date().getDay() + 6) % 7;
+  const week = DAYS.map((d, i) => `<div class="flex justify-between py-1 ${i === n ? 'font-bold' : ''}"><span>${d}</span><span>${esc(hasHours(r) ? dayText(r.hours[i]) : '—')}</span></div>`).join('');
+  const photos = (r.photos || []).map((p, i) => `<button data-act="view" data-i="${i}"><img src="${p}" alt="Carte ${i + 1}" class="h-24 w-24 object-cover rounded-xl border border-stone-300"></button>`).join('');
+  $('overlay').innerHTML = `
+  <div class="fixed inset-0 z-40 bg-[#eef0e8] overflow-y-auto safe-t">
+    <div class="max-w-xl mx-auto pb-10">
+      <div class="sticky top-0 bg-[#14532d] text-white px-4 py-3 flex items-center gap-3 safe-t">
+        <button data-act="closeov" class="text-2xl w-10 h-10" aria-label="Retour">←</button>
+        <h2 class="ff text-xl font-bold truncate flex-1">${esc(r.name)}</h2>
+      </div>
+      <div class="px-4 pt-4 space-y-5">
+        <div class="flex items-center justify-between"><span class="text-stone-700">${esc(r.style)}${distLabel(r) ? ' — ' + esc(distLabel(r)) : ''}</span>${badge(r)}</div>
+        ${r.addr ? `<p>${esc(r.addr)}</p>` : ''}
+        ${r.phone ? `<a href="tel:${esc(r.phone.replace(/[^\d+]/g, ''))}" class="${BTN} flex items-center justify-center bg-[#14532d] text-white">Appeler ${esc(r.phone)}</a>` : ''}
+        <section><h3 class="ff font-bold mb-1">Horaires</h3><div class="text-sm">${week}</div></section>
+        <section><h3 class="ff font-bold mb-2">Carte / menu</h3>${photos ? `<div class="flex gap-2 flex-wrap">${photos}</div>` : '<p class="text-sm text-stone-600">Aucune photo. Ajoutez-en via « Modifier ».</p>'}</section>
+        <section><h3 class="ff font-bold mb-1">Mon avis</h3>
+          <div id="stars">${stars(r.rating || 0, true)}</div>
+          <textarea id="comment" rows="3" placeholder="Votre commentaire…" class="${IN} mt-2">${esc(r.comment || '')}</textarea>
+          <button data-act="saverate" class="${BTN} mt-2 bg-[#e8b923] text-stone-900 w-full">Enregistrer l’avis</button>
+        </section>
+        <div class="grid grid-cols-3 gap-2">
+          <button data-act="orderhere" class="${BTN} bg-[#14532d] text-white col-span-3">Commander ici</button>
+          <button data-act="edit" class="${BTN} bg-white border border-stone-300 col-span-2">Modifier</button>
+          <button data-act="del" class="${BTN} bg-white border border-red-300 text-red-700">Supprimer</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+let tmpRating = 0;
+
+/* ===================== Formulaire ajout / modification ===================== */
+function openForm(r) {
+  F = r ? JSON.parse(JSON.stringify(r)) : { id: uid(), name: '', style: '', addr: '', dist: '', phone: '', hours: emptyHours(), photos: [], lat: null, lng: null, isNew: true };
+  if (!F.hours) F.hours = emptyHours();
+  if (!F.photos) F.photos = [];
+  renderForm();
+}
+function renderForm() {
+  const rows = DAYS.map((d, i) => { const h = F.hours[i]; return `
+    <div class="py-2 border-t border-stone-300">
+      <div class="flex justify-between items-center mb-1"><span class="font-semibold">${d}</span>
+        <label class="text-sm flex items-center gap-2"><input type="checkbox" id="c${i}" ${h.c ? 'checked' : ''} class="w-5 h-5"> Fermé</label></div>
+      <div class="grid grid-cols-4 gap-1">
+        <input type="time" id="s1${i}" value="${esc(h.s1)}" class="${IN} !px-1 !py-2 text-sm" aria-label="${d} ouverture midi">
+        <input type="time" id="e1${i}" value="${esc(h.e1)}" class="${IN} !px-1 !py-2 text-sm" aria-label="${d} fermeture midi">
+        <input type="time" id="s2${i}" value="${esc(h.s2)}" class="${IN} !px-1 !py-2 text-sm" aria-label="${d} ouverture soir">
+        <input type="time" id="e2${i}" value="${esc(h.e2)}" class="${IN} !px-1 !py-2 text-sm" aria-label="${d} fermeture soir">
+      </div>
+      ${i === 0 ? '<button type="button" data-act="copyweek" class="mt-2 text-sm font-semibold text-[#14532d] underline">Copier le lundi sur toute la semaine</button>' : ''}
+    </div>`; }).join('');
+  const ph = F.photos.map((p, i) => `<div class="relative"><img src="${p}" alt="" class="h-20 w-20 object-cover rounded-xl border border-stone-300"><button data-act="rmphoto" data-i="${i}" class="absolute -top-2 -right-2 bg-red-600 text-white w-7 h-7 rounded-full" aria-label="Retirer la photo">×</button></div>`).join('');
+  $('overlay').innerHTML = `
+  <div class="fixed inset-0 z-50 bg-[#eef0e8] overflow-y-auto safe-t">
+    <div class="max-w-xl mx-auto pb-10">
+      <div class="sticky top-0 bg-[#14532d] text-white px-4 py-3 flex items-center gap-3 z-10">
+        <button data-act="cancelform" class="text-2xl w-10 h-10" aria-label="Annuler">←</button>
+        <h2 class="ff text-xl font-bold flex-1">${F.isNew ? 'Nouveau restaurant' : 'Modifier'}</h2>
+      </div>
+      <div class="px-4 pt-4 space-y-3">
+        <label class="block text-sm font-semibold">Nom *<input id="fName" value="${esc(F.name)}" class="${IN} mt-1"></label>
+        <label class="block text-sm font-semibold">Style de cuisine *
+          <select id="fStyle" class="${IN} mt-1"><option value="">Choisir…</option>${STYLES.map(s => `<option ${F.style === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></label>
+        <label class="block text-sm font-semibold">Adresse<input id="fAddr" value="${esc(F.addr)}" class="${IN} mt-1"></label>
+        <label class="block text-sm font-semibold">Distance approximative (ex. 1,2 km ou 5 min)<input id="fDist" value="${esc(F.dist)}" class="${IN} mt-1"></label>
+        <div class="text-sm">
+          <button type="button" data-act="setcoords" class="${BTN} w-full bg-white border border-stone-300">Enregistrer ma position actuelle pour ce restaurant</button>
+          <p id="coordInfo" class="text-stone-600 mt-1">${F.lat != null ? 'Position enregistrée (utilisée pour le tri « Près de moi »).' : 'Facultatif : à faire sur place, pour un tri précis par distance.'}</p>
+        </div>
+        <label class="block text-sm font-semibold">Téléphone<input id="fPhone" type="tel" value="${esc(F.phone)}" class="${IN} mt-1"></label>
+        <section><h3 class="ff font-bold">Horaires</h3><p class="text-xs text-stone-600 mb-1">Midi : ouverture / fermeture, puis soir : ouverture / fermeture.</p>${rows}</section>
+        <section><h3 class="ff font-bold mb-2">Photos de la carte</h3>
+          <div class="flex gap-2 flex-wrap mb-2">${ph}</div>
+          <div class="grid grid-cols-2 gap-2">
+            <label class="${BTN} bg-[#e8b923] text-center cursor-pointer">Prendre une photo<input id="fCam" type="file" accept="image/*" capture="environment" class="hidden"></label>
+            <label class="${BTN} bg-white border border-stone-300 text-center cursor-pointer">Galerie<input id="fGal" type="file" accept="image/*" multiple class="hidden"></label>
+          </div>
+        </section>
+        <button data-act="saveform" class="${BTN} w-full bg-[#14532d] text-white">Enregistrer</button>
+      </div>
+    </div>
+  </div>`;
+}
+/* Lit les champs du formulaire dans le brouillon F (avant re-rendu ou enregistrement) */
+function readForm() {
+  F.name = $('fName').value.trim(); F.style = $('fStyle').value; F.addr = $('fAddr').value.trim();
+  F.dist = $('fDist').value.trim(); F.phone = $('fPhone').value.trim();
+  F.hours = DAYS.map((_, i) => ({ c: $('c' + i).checked, s1: $('s1' + i).value, e1: $('e1' + i).value, s2: $('s2' + i).value, e2: $('e2' + i).value }));
+}
+
+/* ===================== Visionneuse plein écran (zoom au toucher) ===================== */
+function openViewer(i) {
+  const r = S.restos.find(x => x.id === detailId); const src = r && r.photos[i]; if (!src) return;
+  const v = document.createElement('div'); v.id = 'viewer';
+  v.className = 'fixed inset-0 z-[60] bg-black overflow-auto';
+  v.innerHTML = `<button data-act="closeview" class="fixed top-3 right-3 z-10 bg-white/90 w-11 h-11 rounded-full text-2xl safe-t" aria-label="Fermer">×</button>
+    <img data-act="zoom" src="${src}" alt="Carte" class="w-full h-auto min-h-full object-contain" style="touch-action:pan-x pan-y pinch-zoom">`;
+  document.body.appendChild(v);
+}
+
+/* ===================== Actions (délégation des clics) ===================== */
+function closeOv() { $('overlay').innerHTML = ''; detailId = null; F = null; render(); }
+
+document.addEventListener('click', async e => {
+  const el = e.target.closest('[data-act]'); if (!el) return;
+  const a = el.dataset.act, id = el.dataset.id, v = el.dataset.v;
+  switch (a) {
+    case 'tab': ui.tab = v; render(); window.scrollTo(0, 0); break;
+    case 'style': ui.style = v; renderResto(); break;
+    case 'geo':
+      if (ui.pos) { ui.pos = null; ui.sort = 'nom'; renderResto(); break; }
+      if (!navigator.geolocation) { toast('Géolocalisation indisponible : utilisez la distance saisie.'); ui.sort = 'dist'; renderResto(); break; }
+      toast('Localisation en cours…');
+      navigator.geolocation.getCurrentPosition(
+        p => { ui.pos = { lat: p.coords.latitude, lng: p.coords.longitude }; ui.sort = 'dist'; renderResto(); toast('Tri par distance activé'); },
+        () => { ui.sort = 'dist'; renderResto(); toast('Position refusée : tri avec la distance saisie.'); },
+        { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 });
+      break;
+    case 'add': openForm(null); break;
+    case 'open': detailId = id; tmpRating = (S.restos.find(r => r.id === id) || {}).rating || 0; renderDetail(); break;
+    case 'closeov': closeOv(); break;
+    case 'edit': { const r = S.restos.find(x => x.id === detailId); openForm(r); break; }
+    case 'del':
+      if (confirm('Supprimer ce restaurant ?')) { S.restos = S.restos.filter(r => r.id !== detailId); save(); closeOv(); toast('Restaurant supprimé'); }
+      break;
+    case 'star': tmpRating = +v; $('stars').innerHTML = stars(tmpRating, true); break;
+    case 'saverate': {
+      const r = S.restos.find(x => x.id === detailId); r.rating = tmpRating; r.comment = $('comment').value.trim();
+      if (save()) toast('Avis enregistré'); break; }
+    case 'orderhere': S.draft.rid = detailId; save(); ui.tab = 'cmd'; closeOv(); break;
+    case 'view': openViewer(+el.dataset.i); break;
+    case 'closeview': $('viewer').remove(); break;
+    case 'zoom': el.classList.toggle('w-full'); el.classList.toggle('w-[250%]'); el.classList.toggle('max-w-none'); break;
+
+    /* --- formulaire --- */
+    case 'cancelform': { const wasNew = F.isNew; F = null; if (wasNew) closeOv(); else renderDetail(); break; }
+    case 'copyweek': { readForm(); const m = F.hours[0]; F.hours = DAYS.map(() => ({ ...m })); renderForm(); toast('Horaires copiés'); break; }
+    case 'rmphoto': readForm(); F.photos.splice(+el.dataset.i, 1); renderForm(); break;
+    case 'setcoords':
+      if (!navigator.geolocation) { toast('Géolocalisation indisponible'); break; }
+      navigator.geolocation.getCurrentPosition(
+        p => { F.lat = p.coords.latitude; F.lng = p.coords.longitude; $('coordInfo').textContent = 'Position enregistrée (utilisée pour le tri « Près de moi »).'; },
+        () => toast('Position refusée ou indisponible'), { timeout: 10000 });
+      break;
+    case 'saveform': {
+      readForm();
+      if (!F.name) { toast('Le nom est obligatoire'); $('fName').focus(); break; }
+      if (!F.style) { toast('Choisissez un style de cuisine'); break; }
+      const isNew = F.isNew; delete F.isNew;
+      const old = S.restos.find(r => r.id === F.id);
+      if (old) Object.assign(old, F, { rating: old.rating, comment: old.comment }); else S.restos.push(F);
+      if (!save()) { if (isNew) { S.restos = S.restos.filter(r => r.id !== F.id); F.isNew = true; } break; }
+      detailId = F.id; F = null; tmpRating = (S.restos.find(r => r.id === detailId) || {}).rating || 0; renderDetail(); render(); toast('Restaurant enregistré'); break; }
+
+    /* --- commande / historique --- */
+    case 'saveorder': {
+      const note = $('dNote').value.trim(), rid = $('dRid').value;
+      if (!note) { toast('Écrivez d’abord votre commande'); break; }
+      const r = S.restos.find(x => x.id === rid);
+      S.orders.push({ id: uid(), t: Date.now(), rid, rname: r ? r.name : '', note });
+      S.draft = { rid: '', note: '' };
+      if (save()) { toast('Commande enregistrée dans l’historique ✓'); renderCmd(); }
+      break; }
+    case 'reload': { const o = S.orders.find(x => x.id === id); S.draft = { rid: o.rid, note: o.note }; save(); ui.tab = 'cmd'; render(); toast('Commande rechargée'); break; }
+    case 'delorder': if (confirm('Supprimer cette commande ?')) { S.orders = S.orders.filter(o => o.id !== id); save(); renderHist(); } break;
+  }
+});
+
+/* Champs de saisie : recherche, tri, brouillon de commande, photos */
+document.addEventListener('input', e => {
+  if (e.target.id === 'search') { ui.q = e.target.value; renderList(); }
+  if (e.target.id === 'dNote') { S.draft.note = e.target.value; save(); }
+});
+document.addEventListener('change', async e => {
+  const t = e.target;
+  if (t.id === 'sort') { ui.sort = t.value; if (t.value === 'dist' && !ui.pos) toast('Distance saisie utilisée (activez « Près de moi » pour plus de précision)'); renderList(); }
+  if (t.id === 'dRid') { S.draft.rid = t.value; save(); }
+  if (t.id === 'fCam' || t.id === 'fGal') {
+    readForm();
+    for (const f of t.files) { try { F.photos.push(await compress(f)); } catch (_) { toast('Image illisible'); } }
+    renderForm();
+  }
+});
+
+/* Actualisation automatique du statut Ouvert/Fermé toutes les minutes */
+setInterval(() => {
+  if (F || $('viewer')) return;                 // ne pas écraser une saisie ou une photo ouverte
+  if (detailId) { const y = window.scrollY, c = $('comment') && $('comment').value; renderDetail(); if (c != null) $('comment').value = c; window.scrollTo(0, y); }
+  else if (ui.tab === 'resto') renderList();
+}, 60000);
+
+/* ===================== Installation sur l'écran d'accueil ===================== */
+(function () {
+  const icon = "data:image/svg+xml," + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='#14532d'/><circle cx='50' cy='50' r='26' fill='#e8b923'/><circle cx='50' cy='50' r='12' fill='#14532d'/></svg>");
+  const manifest = { name: 'MesSpotsFood', short_name: 'MesSpotsFood', display: 'standalone', orientation: 'portrait',
+    background_color: '#eef0e8', theme_color: '#14532d', start_url: location.href.split('#')[0],
+    icons: [{ src: icon, sizes: 'any', type: 'image/svg+xml', purpose: 'any' }] };
+  try {
+    const l = document.createElement('link'); l.rel = 'manifest';
+    l.href = URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' }));
+    document.head.appendChild(l);
+  } catch (_) {}
+  let evt = null;
+  window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); evt = e; $('installBtn').classList.remove('hidden'); });
+  $('installBtn').addEventListener('click', async () => { if (!evt) return; evt.prompt(); await evt.userChoice; evt = null; $('installBtn').classList.add('hidden'); });
+  window.addEventListener('appinstalled', () => toast('Application installée ✓'));
+})();
+
+render();
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+}
+</script>
+</body>
+</html>
